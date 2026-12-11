@@ -1,0 +1,1499 @@
+diff -ruN orig/HomePet/README.md up/HomePet/README.md
+--- orig/HomePet/README.md	2026-12-10 23:07:28.000000000 +0000
++++ up/HomePet/README.md	2026-12-11 01:39:27.814036935 +0000
+@@ -57,3 +57,16 @@
+    (bad JSON, unsupported schema_version, duplicate ids, unsafe paths, no config) reject the package with a message.
+ 5. If default_animation is missing/invalid, the animation whose id sorts first (case-insensitive) becomes the default.
+ 6. The parsed result is stored as character.json inside the character folder (original kept as character.source.json when replaced).
++
++## Shake reactions & music companion (feature/)
++Settings > Reactions. Both features are optional per character: a character without the animations below keeps working unchanged.
++
++Optional animation ids (exact id, or map your own ids in character.json with `"featureMappings": {"shake_dizzy": "my_dizzy_anim"}`):
++  shake_surprised, shake_stumble, shake_dizzy, shake_balance, shake_recover
++  music_listen, music_head_bob, music_dance, music_slow_dance, music_excited, music_stop
++Missing ids fall back to the closest available one (e.g. shake_stumble -> shake_dizzy -> shake_surprised, then a keyword match on
++animation id/name), then to the character's ON_TAP animation (shake only), then to plain idle. music_stop has no substitute.
++
++Shake: accelerometer (no permission) on a background thread, only while the overlay runs, the screen is on and the feature is enabled.
++Music: MediaSessionManager callbacks (no polling). Needs "Notification access" for Mimo (the Settings screen explains and opens the page);
++Mimo reads playback state only, never audio, titles or notifications. Priority: touch > shake > music > movement > random idle.
+diff -ruN orig/HomePet/app/build.gradle.kts up/HomePet/app/build.gradle.kts
+--- orig/HomePet/app/build.gradle.kts	2026-12-10 08:15:46.000000000 +0000
++++ up/HomePet/app/build.gradle.kts	2026-12-11 01:38:11.032054676 +0000
+@@ -9,8 +9,8 @@
+         applicationId = "com.example.homepet"
+         minSdk = 26
+         targetSdk = 34
+-        versionCode = 2
+-        versionName = "2.0"
++        versionCode = 3
++        versionName = "2.1"
+     }
+     compileOptions {
+         sourceCompatibility = JavaVersion.VERSION_17
+diff -ruN orig/HomePet/app/src/main/AndroidManifest.xml up/HomePet/app/src/main/AndroidManifest.xml
+--- orig/HomePet/app/src/main/AndroidManifest.xml	2026-12-10 08:15:46.000000000 +0000
++++ up/HomePet/app/src/main/AndroidManifest.xml	2026-12-11 01:38:11.031099028 +0000
+@@ -34,6 +34,17 @@
+                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                 android:value="overlay_pet" />
+         </service>
++        <!-- Needed only so Android allows reading media-session playback state (music companion).
++             Declares no notification callbacks: notification content is never read. -->
++        <service
++            android:name=".feature.MimoNotificationListener"
++            android:exported="true"
++            android:label="@string/app_name"
++            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
++            <intent-filter>
++                <action android:name="android.service.notification.NotificationListenerService" />
++            </intent-filter>
++        </service>
+         <service
+             android:name=".IconScanService"
+             android:exported="true"
+diff -ruN orig/HomePet/app/src/main/java/com/example/homepet/PetService.kt up/HomePet/app/src/main/java/com/example/homepet/PetService.kt
+--- orig/HomePet/app/src/main/java/com/example/homepet/PetService.kt	2026-12-10 23:06:12.000000000 +0000
++++ up/HomePet/app/src/main/java/com/example/homepet/PetService.kt	2026-12-11 01:37:44.917423975 +0000
+@@ -8,6 +8,7 @@
+ import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.IntentFilter
++import android.content.SharedPreferences
+ import android.content.res.Configuration
+ import com.example.homepet.icons.ScreenMetrics
+ import com.example.homepet.character.CharacterController
+@@ -23,6 +24,11 @@
+ import android.view.ViewConfiguration
+ import android.view.WindowManager
+ import com.example.homepet.PetView.Mood
++import com.example.homepet.feature.BehaviorDirector
++import com.example.homepet.feature.FeaturePrefs
++import com.example.homepet.feature.MusicAccess
++import com.example.homepet.feature.MusicMonitor
++import com.example.homepet.feature.ShakeSensor
+ import kotlin.math.abs
+ import kotlin.math.hypot
+ import kotlin.math.sign
+@@ -61,13 +67,25 @@
+     private lateinit var repo: CharacterRepository
+     private lateinit var controller: CharacterController
+ 
++    // Shake reactions + music companion (feature/). Created in spawn(), torn down in onDestroy().
++    private lateinit var features: FeaturePrefs
++    private lateinit var director: BehaviorDirector
++    private var shakeSensor: ShakeSensor? = null
++    private var music: MusicMonitor? = null
++    private var screenOn = true
++    private val featureListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> applyFeatureSettings() }   // strong ref: SharedPreferences only holds it weakly
++
+     private val screenReceiver = object : BroadcastReceiver() {
+         override fun onReceive(c: Context, i: Intent) {
+             if (i.action == Intent.ACTION_SCREEN_OFF) {
+                 handler.removeCallbacks(loop); controller.pause()
++                screenOn = false
++                if (::director.isInitialized) { director.setScreenOn(false); applyFeatureSettings() }   // stops the accelerometer
+             } else if (i.action == Intent.ACTION_SCREEN_ON) {
+                 handler.removeCallbacks(loop); handler.post(loop)
+                 controller.resume(); controller.fire(CharacterEvent.ON_SCREEN_WAKE)
++                screenOn = true
++                if (::director.isInitialized) { director.setScreenOn(true); applyFeatureSettings() }
+             }
+         }
+     }
+@@ -129,6 +147,17 @@
+         controller = CharacterController(v)
+         v.character = controller
+         controller.setCharacter(ch, ch?.let { repo.dir(it.id) })
++
++        features = FeaturePrefs(this)
++        director = BehaviorDirector(controller, handler, object : BehaviorDirector.Host {
++            override fun isSettled() = onGround && (pet?.mood == Mood.IDLE || pet?.mood == Mood.SLEEP)
++            override fun onHold() {
++                val pv = pet ?: return
++                if (onGround && (pv.mood == Mood.WALK || pv.mood == Mood.SLEEP)) { pv.mood = Mood.IDLE; vx = 0f; timer = 30 }
++            }
++        })
++        shakeSensor = ShakeSensor(this, handler) { level -> director.onShake(level) }
++        music = MusicMonitor(this, handler) { st -> director.onMusicState(st) }
+         val slop = ViewConfiguration.get(this).scaledTouchSlop
+         var downX = 0f; var downY = 0f; var offX = 0f; var offY = 0f; var moved = false
+         v.setOnTouchListener { _, e ->
+@@ -141,6 +170,7 @@
+                 MotionEvent.ACTION_MOVE -> {
+                     if (!moved && hypot(e.rawX - downX, e.rawY - downY) > slop) {
+                         moved = true; v.mood = Mood.DRAGGED; vx = 0f; vy = 0f; onGround = false
++                        director.onUserBegin()
+                         controller.fire(CharacterEvent.ON_DRAG_START)
+                     }
+                     if (moved) {
+@@ -149,14 +179,19 @@
+                     }
+                 }
+                 MotionEvent.ACTION_UP -> {
+-                    if (moved) { v.mood = Mood.AIR; vx = 0f; vy = 0f; onGround = false; controller.fire(CharacterEvent.ON_DRAG_END) }
++                    if (moved) {
++                        v.mood = Mood.AIR; vx = 0f; vy = 0f; onGround = false
++                        controller.fire(CharacterEvent.ON_DRAG_END)
++                        director.onUserEnd(1200L)
++                    }
+                     else {                                  // tap: a real hop
+                         v.mood = Mood.HAPPY
++                        director.onUserBegin(); director.onUserEnd(2500L)
+                         controller.fire(CharacterEvent.ON_TAP)
+                         if (onGround) { vy = -sqrt(2f * g * 30f * d); onGround = false }
+                     }
+                 }
+-                MotionEvent.ACTION_CANCEL -> { v.mood = Mood.AIR; vx = 0f; vy = 0f; onGround = false }
++                MotionEvent.ACTION_CANCEL -> { v.mood = Mood.AIR; vx = 0f; vy = 0f; onGround = false; if (moved) director.onUserEnd(1200L) }
+             }
+             true
+         }
+@@ -167,6 +202,10 @@
+             pet = v
+             handler.post(loop)
+             running = true
++            screenOn = true
++            features.prefs.registerOnSharedPreferenceChangeListener(featureListener)
++            MusicAccess.onChanged = { applyFeatureSettings() }
++            applyFeatureSettings()
+             val f = IntentFilter().apply { addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF) }
+             if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenReceiver, f, Context.RECEIVER_NOT_EXPORTED)
+             else registerReceiver(screenReceiver, f)
+@@ -198,6 +237,28 @@
+         v.invalidate()
+     }
+ 
++    /**
++     * Single place that turns the stored settings + screen state + permission into running / stopped listeners.
++     * Sensors and media callbacks exist only while the matching feature is enabled, the overlay runs and (for the sensor) the screen is on.
++     */
++    private fun applyFeatureSettings() {
++        if (!::director.isInitialized) return
++        val shake = shakeSensor
++        director.shakeEnabled = features.shakeEnabled
++        director.intensityReactions = features.shakeIntensity
++        if (features.shakeEnabled && screenOn) shake?.start(features.shakeSensitivity, features.shakeCooldownSec * 1000L)
++        else shake?.stop()
++
++        director.musicEnabled = features.musicEnabled
++        val m = music
++        if (features.musicEnabled && MusicAccess.isGranted(this)) {
++            if (m != null && !m.running) m.start()
++        } else {
++            m?.stop()
++            director.onMusicUnavailable()
++        }
++    }
++
+     private fun applyTheme() {
+         val v = pet ?: return
+         theme = PetTheme.load(this)
+@@ -206,10 +267,14 @@
+         foot = size * (ch?.footY ?: theme.footY) / 100f
+         lp.width = size; lp.height = size
+         v.theme = theme
++        director.reset()                                           // forget behaviour state tied to the old character
+         controller.setCharacter(ch, ch?.let { repo.dir(it.id) })   // releases the old character's resources
+     }
+ 
+-    private fun setIdle(frames: Int) { pet?.mood = Mood.IDLE; timer = frames; controller.fire(CharacterEvent.ON_IDLE) }
++    private fun setIdle(frames: Int) {
++        pet?.mood = Mood.IDLE; timer = frames; controller.fire(CharacterEvent.ON_IDLE)
++        if (::director.isInitialized) director.onPetSettled()
++    }
+ 
+     /** Highest surface the feet are resting on / landing on this tick (icons are one-way platforms). */
+     private fun findSupport(prevFeet: Float, feet: Float): Support? {
+@@ -305,7 +370,7 @@
+ 
+         if (onGround) {
+             when (v.mood) {
+-                Mood.IDLE -> { vx = 0f; if (--timer <= 0) decide() }
++                Mood.IDLE -> { vx = 0f; if (--timer <= 0 && !director.holdsPet) decide() }
+                 Mood.SLEEP -> { vx = 0f; if (--timer <= 0) setIdle(20) }
+                 Mood.WALK -> {
+                     val dx = walkTargetX - (px + size / 2f)
+@@ -325,6 +390,11 @@
+         handler.removeCallbacks(loop)
+         running = false
+         try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
++        shakeSensor?.stop(); shakeSensor = null
++        music?.stop(); music = null
++        MusicAccess.onChanged = null
++        if (::features.isInitialized) features.prefs.unregisterOnSharedPreferenceChangeListener(featureListener)
++        if (::director.isInitialized) director.release()
+         if (::controller.isInitialized) controller.release()
+         pet?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+         pet = null
+diff -ruN orig/HomePet/app/src/main/java/com/example/homepet/character/CharacterController.kt up/HomePet/app/src/main/java/com/example/homepet/character/CharacterController.kt
+--- orig/HomePet/app/src/main/java/com/example/homepet/character/CharacterController.kt	2026-12-09 19:21:06.000000000 +0000
++++ up/HomePet/app/src/main/java/com/example/homepet/character/CharacterController.kt	2026-12-11 01:36:40.361309528 +0000
+@@ -17,6 +17,8 @@
+     private var event: CharacterAnimationRenderer? = null
+     private var eventBy: CharacterEvent? = null
+     private var locked = false          // a non-looping event animation is playing
++    private var owned = false           // the current event animation belongs to BehaviorDirector (shake / music)
++    private var ownedDone: (() -> Unit)? = null
+     private var preview: Bitmap? = null
+     private var gen = 0
+     private val dest = RectF()
+@@ -24,6 +26,8 @@
+     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+ 
+     val active: Boolean get() = registry != null
++    /** Read-only view of the active character's animations, for optional-animation lookup. */
++    val registryOrNull: AnimationRegistry? get() = registry
+     val canDraw: Boolean get() = registry != null &&
+         (preview != null || base?.isReady == true || event?.isReady == true)
+ 
+@@ -31,6 +35,7 @@
+         gen++
+         base?.release(); event?.release()
+         base = null; event = null; locked = false; eventBy = null; preview = null
++        owned = false; ownedDone = null
+         registry = if (m != null && dir != null) AnimationRegistry(m, dir) else null
+         val reg = registry
+         if (reg == null) { view.invalidate(); return }
+@@ -58,7 +63,7 @@
+ 
+     fun fire(ev: CharacterEvent) {
+         val reg = registry ?: return
+-        if (ev == CharacterEvent.ON_IDLE) { if (!locked) returnToBase(); return }
++        if (ev == CharacterEvent.ON_IDLE) { if (!locked && !owned) returnToBase(); return }
+         val id = reg.idFor(ev)
+         if (id == null) {
+             if (ev == CharacterEvent.ON_DRAG_END || ev == CharacterEvent.ON_INTERACTION_COMPLETE) returnToBase()
+@@ -70,6 +75,7 @@
+     private fun playEvent(id: String, ev: CharacterEvent) {
+         val def = registry?.get(id) ?: return
+         event?.release(); event = null
++        owned = false; ownedDone = null          // a regular (user / system) event always takes over
+         val r = load(id, ev) ?: return
+         event = r; eventBy = ev; locked = !def.loop
+         base?.pause()
+@@ -86,9 +92,41 @@
+     private fun returnToBase() {
+         if (event == null) return
+         event?.release(); event = null; eventBy = null; locked = false
++        owned = false; ownedDone = null
+         base?.resume()
+     }
+ 
++    /**
++     * Plays [id] on behalf of BehaviorDirector. Looping animations play until replaced / [stopOwned]; non-looping ones
++     * call [onDone] once at the end. Returns false (and changes nothing visible) if the id is unknown or cannot be created.
++     * Regular events (tap, drag) replace it, and ON_IDLE does not clear it.
++     */
++    fun playOwned(id: String, onDone: (() -> Unit)? = null): Boolean {
++        val reg = registry ?: return false
++        val def = reg.get(id) ?: return false
++        val r = reg.createRenderer(def) ?: return false
++        event?.release(); event = null
++        r.load(def, reg.dir, object : CharacterAnimationRenderer.Listener {
++            override fun onInvalidate() { view.invalidate() }
++            override fun onComplete() { view.post { if (event === r && owned) ownedFinished() } }
++        })
++        event = r; eventBy = null; owned = true; locked = false; ownedDone = onDone
++        base?.pause()
++        r.play()
++        return true
++    }
++
++    private fun ownedFinished() { val cb = ownedDone; ownedDone = null; cb?.invoke() }
++
++    /** Drops a director-owned animation and returns to the resting animation. No-op if something else is playing. */
++    fun stopOwned() {
++        if (!owned) return
++        owned = false; ownedDone = null
++        event?.release(); event = null; eventBy = null; locked = false
++        base?.resume()
++        view.invalidate()
++    }
++
+     fun pause() { base?.pause(); event?.pause() }
+     fun resume() { if (event != null) event?.resume() else base?.resume() }
+ 
+@@ -104,5 +142,6 @@
+         gen++
+         base?.release(); event?.release()
+         base = null; event = null; registry = null; preview = null
++        owned = false; ownedDone = null
+     }
+ }
+diff -ruN orig/HomePet/app/src/main/java/com/example/homepet/character/CharacterModels.kt up/HomePet/app/src/main/java/com/example/homepet/character/CharacterModels.kt
+--- orig/HomePet/app/src/main/java/com/example/homepet/character/CharacterModels.kt	2026-12-10 21:00:58.000000000 +0000
++++ up/HomePet/app/src/main/java/com/example/homepet/character/CharacterModels.kt	2026-12-11 01:36:32.205715684 +0000
+@@ -37,5 +37,6 @@
+     val defaultAnimation: String? = null,
+     val animations: List<AnimationDef> = emptyList(),
+     val mappings: Map<String, String> = emptyMap(),
+-    val masterReference: String? = null          // optional master/reference artwork
++    val masterReference: String? = null,         // optional master/reference artwork
++    val featureMappings: Map<String, String> = emptyMap()   // optional: feature animation id (e.g. shake_dizzy) -> this character's animation id
+ )
+diff -ruN orig/HomePet/app/src/main/java/com/example/homepet/character/DynamicConfigReader.kt up/HomePet/app/src/main/java/com/example/homepet/character/DynamicConfigReader.kt
+--- orig/HomePet/app/src/main/java/com/example/homepet/character/DynamicConfigReader.kt	2026-12-10 21:00:58.000000000 +0000
++++ up/HomePet/app/src/main/java/com/example/homepet/character/DynamicConfigReader.kt	2026-12-11 01:36:32.206223298 +0000
+@@ -101,12 +101,17 @@
+             }
+         }
+ 
++        val feat = LinkedHashMap<String, String>()
++        (o.optJSONObject("feature_mappings") ?: o.optJSONObject("featureMappings"))?.let { b ->
++            b.keys().forEach { k -> alias[b.optString(k)]?.let { feat[k] = it } }
++        }
++
+         val m = CharacterManifest(
+             schemaVersion = ManifestParser.SCHEMA_VERSION, id = charId, name = name,
+             description = o.optString("description"), preview = preview, masterReference = master,
+             sizeDp = o.optDouble("size_dp", 110.0).toFloat().coerceIn(48f, 300f),
+             footY = o.optDouble("foot_y", 96.0).toFloat().coerceIn(50f, 100f),
+-            defaultAnimation = default, animations = anims, mappings = maps
++            defaultAnimation = default, animations = anims, mappings = maps, featureMappings = feat
+         )
+         val v = ManifestParser.validate(m)
+         if (v.isNotEmpty()) throw ManifestParser.ManifestException(v)
+diff -ruN orig/HomePet/app/src/main/java/com/example/homepet/character/ManifestParser.kt up/HomePet/app/src/main/java/com/example/homepet/character/ManifestParser.kt
+--- orig/HomePet/app/src/main/java/com/example/homepet/character/ManifestParser.kt	2026-12-10 21:00:58.000000000 +0000
++++ up/HomePet/app/src/main/java/com/example/homepet/character/ManifestParser.kt	2026-12-11 01:36:32.205973308 +0000
+@@ -49,6 +49,10 @@
+         o.optJSONObject("behaviorMappings")?.let { b ->
+             b.keys().forEach { k -> if (k in EVENTS) map[k] = b.optString(k) }   // unknown events are ignored
+         }
++        val feat = LinkedHashMap<String, String>()
++        o.optJSONObject("featureMappings")?.let { b ->
++            b.keys().forEach { k -> b.optString(k).takeIf { it.isNotBlank() }?.let { v -> feat[k] = v } }   // resolved leniently at runtime
++        }
+         return CharacterManifest(
+             schemaVersion = o.optInt("schemaVersion", -1),
+             id = c?.optString("id").orEmpty(),
+@@ -59,7 +63,7 @@
+             footY = c?.optDouble("footY", 96.0)?.toFloat() ?: 96f,
+             masterReference = c?.optString("masterReference")?.takeIf { it.isNotEmpty() },
+             defaultAnimation = o.optString("defaultAnimation", "").takeIf { it.isNotEmpty() },
+-            animations = anims, mappings = map
++            animations = anims, mappings = map, featureMappings = feat
+         )
+     }
+ 
+@@ -162,6 +166,7 @@
+         m.animations.forEach { arr.put(animJson(it)) }
+         o.put("animations", arr)
+         o.put("behaviorMappings", JSONObject(m.mappings))
++        if (m.featureMappings.isNotEmpty()) o.put("featureMappings", JSONObject(m.featureMappings))
+         return o.toString(2)
+     }
+ 
+diff -ruN orig/HomePet/app/src/main/java/com/example/homepet/feature/BehaviorDirector.kt up/HomePet/app/src/main/java/com/example/homepet/feature/BehaviorDirector.kt
+--- orig/HomePet/app/src/main/java/com/example/homepet/feature/BehaviorDirector.kt	1970-01-01 00:00:00.000000000 +0000
++++ up/HomePet/app/src/main/java/com/example/homepet/feature/BehaviorDirector.kt	2026-12-11 01:37:14.181173851 +0000
+@@ -0,0 +1,358 @@
++package com.example.homepet.feature
++
++import android.os.Handler
++import android.os.SystemClock
++import com.example.homepet.character.CharacterController
++import kotlin.random.Random
++
++/**
++ * Single owner of the shake and music behaviours, layered on top of the existing CharacterController.
++ *
++ * Priority (highest first): direct user interaction > shake reaction > music companion > movement/exploration > random idle.
++ *  - user touch cancels shake + music at once; music resumes after the interaction ends (if still playing)
++ *  - a shake interrupts music; music resumes after the reaction (if still playing)
++ *  - music never starts while a higher-priority behaviour is active or while the pet is mid-air / walking
++ *    (it waits for [onPetSettled]); while shake/music owns the character, [holdsPet] tells PetService not to start new walks/jumps
++ * Animations are only ever played through CharacterController.playOwned, so there is exactly one animation controller.
++ * Every delayed action carries a serial number; bumping the serial invalidates stale callbacks (no cancel races).
++ * Everything runs on the main thread.
++ */
++class BehaviorDirector(
++    private val controller: CharacterController,
++    private val handler: Handler,
++    private val host: Host
++) {
++    interface Host {
++        /** True when the pet stands still on the ground (idle or asleep), i.e. it is a good moment for an ambient animation. */
++        fun isSettled(): Boolean
++        /** The director is taking the character: stop walking, wake up. */
++        fun onHold()
++    }
++
++    companion object {
++        const val STOP_GRACE_MS = 1500L          // a pause/stop must last this long before it counts (track changes, app switches)
++        const val MIN_STOP_REACTION_MS = 4000L   // music_stop only if the music behaviour had been running this long
++        const val RELISTEN_AFTER_MS = 60_000L    // "notice the music" intro is skipped for a quick resume
++        const val STEP_LOOP_MS = 1600L           // how long a looping animation is held as a shake step
++        const val STEP_MAX_MS = 12_000L          // safety net for non-looping steps that never report completion
++        const val LISTEN_LOOP_MS = 2500L
++        const val DWELL_MIN_MS = 9_000L          // music animations are held at least this long before varying
++        const val DWELL_MAX_MS = 18_000L
++        const val MAX_CONTINUOUS_MS = 180_000L   // after this long the pet goes back to exploring (music keeps playing)
++        private val LOOP_WEIGHTS = intArrayOf(45, 25, 15, 15)   // head_bob, dance, slow_dance, excited
++    }
++
++    var shakeEnabled = true
++        set(v) { if (field == v) return; field = v; if (!v) abortShake() }
++    var intensityReactions = true
++    var musicEnabled = true
++        set(v) { if (field == v) return; field = v; if (!v) stopMusicSilently() else if (musicState == MusicState.PLAYING) requestMusic(shouldListen()) }
++
++    val holdsPet: Boolean get() = shakeActive || musicRunning
++
++    private val token = Any()
++    private var screenOn = true
++    private var userBusy = false
++
++    // shake
++    private var shakeActive = false
++    private var shakeSteps: List<String> = emptyList()
++    private var shakeIdx = 0
++    private var shakeSerial = 0
++
++    // music
++    private var musicState = MusicState.NONE
++    private var musicRunning = false     // the music behaviour currently owns the character
++    private var musicShown = false       // already shown for this playback (prevents restarts)
++    private var musicPending = false     // wants to start, waiting for the pet to settle
++    private var stopping = false         // music_stop reaction is playing
++    private var musicStartAt = 0L
++    private var lastMusicEnd = 0L
++    private var loopIds: List<String> = emptyList()
++    private var loopWeights: List<Int> = emptyList()
++    private var lastLoop: String? = null
++    private var phaseSerial = 0
++    private var runSerial = 0
++    private var graceSerial = 0
++    private var reconcileSerial = 0
++
++    private fun later(delayMs: Long, block: () -> Unit) {
++        handler.postAtTime({ block() }, token, SystemClock.uptimeMillis() + delayMs)
++    }
++
++    private fun anims() = FeatureAnimations(controller.registryOrNull)
++
++    // ───────────────────────── shake ─────────────────────────
++
++    /** [level] 1 light, 2 medium, 3 strong. */
++    fun onShake(level: Int) {
++        if (!shakeEnabled || !screenOn || userBusy || shakeActive) return
++        val steps = buildShake(anims(), if (intensityReactions) level else 1)
++        if (steps.isEmpty()) return                   // character has nothing usable: do not interrupt anything
++        interruptMusic()
++        reconcileSerial++
++        shakeActive = true
++        shakeSteps = steps; shakeIdx = 0
++        shakeSerial++
++        host.onHold()
++        runShakeStep()
++    }
++
++    private fun buildShake(a: FeatureAnimations, level: Int): List<String> {
++        val sur = a.resolve(FeatureAnim.SHAKE_SURPRISED)
++        val stu = a.resolve(FeatureAnim.SHAKE_STUMBLE)
++        val diz = a.resolve(FeatureAnim.SHAKE_DIZZY)
++        val bal = a.resolve(FeatureAnim.SHAKE_BALANCE)
++        val rec = a.resolve(FeatureAnim.SHAKE_RECOVER)
++        val seq: List<String?> = when {
++            level <= 1 -> listOf(sur, rec)
++            level == 2 -> listOf(sur, if (Random.nextBoolean()) stu else diz, if (Random.nextInt(100) < 70) bal else null, rec)
++            else -> listOf(sur, stu, diz, bal, rec)
++        }
++        val out = seq.filterNotNull().distinct()
++        return if (out.isNotEmpty()) out else listOfNotNull(a.tapReaction())
++    }
++
++    private fun runShakeStep() {
++        val s = shakeSerial
++        while (shakeIdx < shakeSteps.size) {
++            val i = shakeIdx
++            val id = shakeSteps[i]
++            val ok = controller.playOwned(id) { if (shakeActive && s == shakeSerial && shakeIdx == i) advanceShake() }
++            if (ok) {
++                val wait = if (anims().isLooping(id)) STEP_LOOP_MS else STEP_MAX_MS
++                later(wait) { if (shakeActive && s == shakeSerial && shakeIdx == i) advanceShake() }
++                return
++            }
++            shakeIdx++                                 // unplayable step: skip it, never get stuck
++        }
++        endShake()
++    }
++
++    private fun advanceShake() { shakeIdx++; runShakeStep() }
++
++    private fun endShake() {
++        shakeActive = false; shakeSteps = emptyList(); shakeSerial++
++        controller.stopOwned()                         // back to the previous resting behaviour
++        reconcileMusic(600)
++    }
++
++    private fun abortShake() {
++        if (!shakeActive) return
++        shakeActive = false; shakeSteps = emptyList(); shakeSerial++
++        controller.stopOwned()
++        reconcileMusic(300)
++    }
++
++    // ───────────────────────── music ─────────────────────────
++
++    fun onMusicState(s: MusicState) {
++        musicState = s
++        if (!musicEnabled || !screenOn) return
++        if (s == MusicState.PLAYING) {
++            graceSerial++                              // cancels a pending "music stopped" decision
++            if (stopping) { stopping = false; musicRunning = false; phaseSerial++; controller.stopOwned() }
++            if (!musicRunning) requestMusic(!musicShown && shouldListen())
++            return
++        }
++        if (!musicShown) { musicPending = false; return }
++        val g = ++graceSerial
++        later(STOP_GRACE_MS) {
++            if (g == graceSerial && musicState != MusicState.PLAYING) {
++                endMusic(playStop = musicState == MusicState.STOPPED || musicState == MusicState.NONE)
++            }
++        }
++    }
++
++    /** Access was revoked / the monitor stopped: end the behaviour quietly (no music_stop reaction). */
++    fun onMusicUnavailable() { musicState = MusicState.NONE; stopMusicSilently() }
++
++    private fun stopMusicSilently() {
++        graceSerial++; phaseSerial++; runSerial++
++        val was = musicRunning
++        musicRunning = false; musicShown = false; musicPending = false; stopping = false
++        if (was && !shakeActive) controller.stopOwned()
++    }
++
++    private fun shouldListen(): Boolean = lastMusicEnd == 0L || SystemClock.uptimeMillis() - lastMusicEnd > RELISTEN_AFTER_MS
++
++    private fun canStartAmbient() = screenOn && !userBusy && !shakeActive && host.isSettled()
++
++    private fun requestMusic(listen: Boolean) {
++        if (!musicEnabled || musicRunning || musicState != MusicState.PLAYING) return
++        if (!canStartAmbient()) { musicPending = true; return }
++        startMusic(listen)
++    }
++
++    /** PetService calls this whenever the pet comes to rest on the ground. */
++    fun onPetSettled() {
++        if (!musicPending) return
++        if (musicState != MusicState.PLAYING || !musicEnabled) { musicPending = false; return }
++        requestMusic(!musicShown && shouldListen())
++    }
++
++    private fun startMusic(listen: Boolean) {
++        val a = anims()
++        val order = listOf(FeatureAnim.MUSIC_HEAD_BOB, FeatureAnim.MUSIC_DANCE, FeatureAnim.MUSIC_SLOW_DANCE, FeatureAnim.MUSIC_EXCITED)
++        val ids = ArrayList<String>(); val ws = ArrayList<Int>()
++        for ((i, fa) in order.withIndex()) {
++            val id = a.resolve(fa) ?: continue
++            if (id !in ids) { ids += id; ws += LOOP_WEIGHTS[i] }
++        }
++        var listenId = if (listen) a.resolve(FeatureAnim.MUSIC_LISTEN) else null
++        if (listenId != null && ids.size == 1 && ids[0] == listenId) listenId = null   // would just replay the same clip
++        if (listenId == null && ids.isEmpty()) { musicPending = false; return }       // character has no music animations
++        loopIds = ids; loopWeights = ws; lastLoop = null
++        musicPending = false; musicShown = true; musicRunning = true; stopping = false
++        musicStartAt = SystemClock.uptimeMillis()
++        phaseSerial++
++        val r = ++runSerial
++        host.onHold()
++        later(MAX_CONTINUOUS_MS) { if (musicRunning && r == runSerial) finishMusicVisual() }
++        if (listenId != null) playPhase(listenId, true) else nextPhase()
++    }
++
++    private fun playPhase(id: String, listen: Boolean) {
++        val p = ++phaseSerial
++        val loops = anims().isLooping(id)
++        val ok = controller.playOwned(id) { if (musicRunning && p == phaseSerial) onPhaseFinished(listen) }
++        if (!ok) {
++            if (!listen) { loopIds = loopIds - id; loopWeights = rebuildWeights() }
++            nextPhase(); return
++        }
++        if (listen) {
++            later(if (loops) LISTEN_LOOP_MS else STEP_MAX_MS) { if (musicRunning && p == phaseSerial) onPhaseFinished(true) }
++        } else if (loops) {
++            if (loopIds.size > 1) later(Random.nextLong(DWELL_MIN_MS, DWELL_MAX_MS)) { if (musicRunning && p == phaseSerial) nextPhase() }
++        } else {
++            later(STEP_MAX_MS) { if (musicRunning && p == phaseSerial) onPhaseFinished(false) }
++        }
++    }
++
++    private fun rebuildWeights(): List<Int> {
++        // Weights are positional; after dropping an id just fall back to equal weights.
++        return loopIds.map { 1 }
++    }
++
++    private fun onPhaseFinished(listen: Boolean) {
++        if (listen) { nextPhase(); return }
++        controller.stopOwned()                          // finished a one-shot dance: relax briefly, then vary
++        val p = ++phaseSerial
++        later(Random.nextLong(2500L, 5000L)) { if (musicRunning && p == phaseSerial) nextPhase() }
++    }
++
++    private fun nextPhase() {
++        if (!musicRunning) return
++        if (loopIds.isEmpty()) { finishMusicVisual(); return }
++        playPhase(pickLoop(), false)
++    }
++
++    private fun pickLoop(): String {
++        if (loopIds.size == 1) return loopIds[0]
++        var total = 0
++        for (i in loopIds.indices) if (loopIds[i] != lastLoop) total += loopWeights.getOrElse(i) { 1 }
++        var roll = Random.nextInt(maxOf(total, 1))
++        for (i in loopIds.indices) {
++            if (loopIds[i] == lastLoop) continue
++            roll -= loopWeights.getOrElse(i) { 1 }
++            if (roll < 0) { lastLoop = loopIds[i]; return loopIds[i] }
++        }
++        lastLoop = loopIds[0]; return loopIds[0]
++    }
++
++    /** Releases the pet but keeps [musicShown], so the same playback does not trigger the behaviour again. */
++    private fun finishMusicVisual() {
++        musicRunning = false; phaseSerial++; runSerial++
++        controller.stopOwned()
++    }
++
++    private fun endMusic(playStop: Boolean) {
++        val ranFor = SystemClock.uptimeMillis() - musicStartAt
++        val was = musicRunning
++        musicShown = false; musicPending = false
++        lastMusicEnd = SystemClock.uptimeMillis()
++        phaseSerial++; runSerial++
++        if (!was) return
++        val stopId = if (playStop && ranFor >= MIN_STOP_REACTION_MS && !shakeActive && !userBusy) anims().resolve(FeatureAnim.MUSIC_STOP) else null
++        if (stopId == null) { musicRunning = false; controller.stopOwned(); return }
++        stopping = true                                  // pet stays still during the reaction
++        val p = ++phaseSerial
++        val ok = controller.playOwned(stopId) { if (stopping && p == phaseSerial) finishStop() }
++        if (!ok) { finishStop(); return }
++        later(STEP_MAX_MS) { if (stopping && p == phaseSerial) finishStop() }
++    }
++
++    private fun finishStop() {
++        stopping = false; musicRunning = false; phaseSerial++
++        controller.stopOwned()
++    }
++
++    /** Suspends the music behaviour for a higher-priority one. [musicShown] is kept so it resumes without the intro. */
++    private fun interruptMusic() {
++        musicRunning = false; stopping = false; phaseSerial++; runSerial++
++    }
++
++    /** After an interruption: resume music if it is still playing, otherwise forget it silently. */
++    private fun reconcileMusic(delayMs: Long) {
++        val r = ++reconcileSerial
++        later(delayMs) {
++            if (r != reconcileSerial || !musicEnabled) return@later
++            if (musicState == MusicState.PLAYING) requestMusic(!musicShown && shouldListen())
++            else { musicShown = false; musicPending = false }
++        }
++    }
++
++    // ───────────────────────── user / system ─────────────────────────
++
++    /** The user touched the pet (drag start or tap). Highest priority: everything else stops now. */
++    fun onUserBegin() {
++        userBusy = true
++        reconcileSerial++
++        shakeActive = false; shakeSteps = emptyList(); shakeSerial++
++        interruptMusic()
++        controller.stopOwned()
++    }
++
++    /** Interaction finished; [holdMs] keeps ambient behaviour away while the interaction's own animation plays. */
++    fun onUserEnd(holdMs: Long) {
++        val r = ++reconcileSerial
++        later(holdMs) {
++            if (r != reconcileSerial) return@later
++            userBusy = false
++            reconcileMusic(0)
++        }
++    }
++
++    fun setScreenOn(on: Boolean) {
++        if (screenOn == on) return
++        screenOn = on
++        if (!on) {
++            reconcileSerial++
++            shakeActive = false; shakeSteps = emptyList(); shakeSerial++
++            interruptMusic()
++            controller.stopOwned()
++            musicShown = false; musicPending = false
++            graceSerial++
++        } else if (musicEnabled && musicState == MusicState.PLAYING) {
++            val r = ++reconcileSerial
++            later(1500L) { if (r == reconcileSerial) requestMusic(shouldListen()) }    // let the wake animation finish first
++        }
++    }
++
++    /** The active character is being replaced: forget everything tied to the old one. */
++    fun reset() {
++        shakeActive = false; shakeSteps = emptyList(); shakeSerial++
++        musicRunning = false; stopping = false; musicShown = false; musicPending = false
++        phaseSerial++; runSerial++; graceSerial++
++        val r = ++reconcileSerial
++        if (musicEnabled && screenOn && musicState == MusicState.PLAYING) {
++            later(800L) { if (r == reconcileSerial) requestMusic(shouldListen()) }
++        }
++    }
++
++    fun release() {
++        handler.removeCallbacksAndMessages(token)
++        shakeActive = false; musicRunning = false; stopping = false; musicShown = false; musicPending = false
++        shakeSerial++; phaseSerial++; runSerial++; graceSerial++; reconcileSerial++
++    }
++}
+diff -ruN orig/HomePet/app/src/main/java/com/example/homepet/feature/FeatureAnimations.kt up/HomePet/app/src/main/java/com/example/homepet/feature/FeatureAnimations.kt
+--- orig/HomePet/app/src/main/java/com/example/homepet/feature/FeatureAnimations.kt	1970-01-01 00:00:00.000000000 +0000
++++ up/HomePet/app/src/main/java/com/example/homepet/feature/FeatureAnimations.kt	2026-12-11 01:36:32.185087282 +0000
+@@ -0,0 +1,52 @@
++package com.example.homepet.feature
++
++import com.example.homepet.character.AnimationRegistry
++import com.example.homepet.character.CharacterEvent
++
++/** The optional animation ids the shake / music features look for. [fallbacks] are tried in order, then [keywords]. */
++enum class FeatureAnim(val id: String, val fallbacks: List<String>, val keywords: List<String>) {
++    SHAKE_SURPRISED("shake_surprised", listOf("shake_stumble", "shake_dizzy"), listOf("surpris", "startl")),
++    SHAKE_STUMBLE("shake_stumble", listOf("shake_dizzy", "shake_surprised", "shake_balance"), listOf("stumbl", "wobbl")),
++    SHAKE_DIZZY("shake_dizzy", listOf("shake_stumble", "shake_balance", "shake_surprised"), listOf("dizz")),
++    SHAKE_BALANCE("shake_balance", listOf("shake_recover", "shake_dizzy", "shake_stumble"), listOf("balanc")),
++    SHAKE_RECOVER("shake_recover", listOf("shake_balance"), listOf("recover")),
++    MUSIC_LISTEN("music_listen", listOf("music_head_bob", "music_slow_dance"), listOf("listen", "headphone")),
++    MUSIC_HEAD_BOB("music_head_bob", listOf("music_slow_dance", "music_listen", "music_excited", "music_dance"), listOf("headbob", "head_bob", "groov")),
++    MUSIC_DANCE("music_dance", listOf("music_excited", "music_head_bob", "music_slow_dance"), listOf("danc")),
++    MUSIC_SLOW_DANCE("music_slow_dance", listOf("music_head_bob", "music_listen", "music_dance"), listOf("slow_danc", "slowdanc", "sway")),
++    MUSIC_EXCITED("music_excited", listOf("music_dance", "music_head_bob"), listOf("excit", "cheer")),
++    MUSIC_STOP("music_stop", emptyList(), emptyList())   // no substitute: without it the character just relaxes
++}
++
++/**
++ * Resolves a [FeatureAnim] to an animation id that really exists in the ACTIVE character. Nothing is assumed:
++ * 1. the character's optional "featureMappings" entry (feature id -> its own animation id)
++ * 2. an animation with exactly the feature id
++ * 3. the documented fallbacks, each checked the same way
++ * 4. an animation whose id/name contains a keyword (e.g. "dizz")
++ * 5. null -> the caller skips the step (the character simply keeps its normal idle)
++ */
++class FeatureAnimations(private val reg: AnimationRegistry?) {
++    private fun direct(id: String): String? {
++        val r = reg ?: return null
++        r.manifest.featureMappings[id]?.takeIf { r.has(it) }?.let { return it }
++        return id.takeIf { r.has(it) }
++    }
++
++    fun resolve(a: FeatureAnim): String? {
++        val r = reg ?: return null
++        direct(a.id)?.let { return it }
++        for (f in a.fallbacks) direct(f)?.let { return it }
++        if (a.keywords.isEmpty()) return null
++        for (def in r.manifest.animations) {
++            val hay = (def.id + " " + def.name).lowercase()
++            if (a.keywords.any { hay.contains(it) }) return def.id
++        }
++        return null
++    }
++
++    /** Safe existing reaction used when a character has no shake animation at all. */
++    fun tapReaction(): String? = reg?.idFor(CharacterEvent.ON_TAP)
++
++    fun isLooping(id: String): Boolean = reg?.get(id)?.loop ?: false
++}
+diff -ruN orig/HomePet/app/src/main/java/com/example/homepet/feature/FeaturePrefs.kt up/HomePet/app/src/main/java/com/example/homepet/feature/FeaturePrefs.kt
+--- orig/HomePet/app/src/main/java/com/example/homepet/feature/FeaturePrefs.kt	1970-01-01 00:00:00.000000000 +0000
++++ up/HomePet/app/src/main/java/com/example/homepet/feature/FeaturePrefs.kt	2026-12-11 01:36:13.953355859 +0000
+@@ -0,0 +1,43 @@
++package com.example.homepet.feature
++
++import android.content.Context
++import android.content.SharedPreferences
++
++/**
++ * Settings for the shake + music features. Same persistence mechanism as the rest of the app (SharedPreferences);
++ * PetService listens for changes so toggles apply immediately without restarting the overlay.
++ */
++class FeaturePrefs(ctx: Context) {
++    val prefs: SharedPreferences = ctx.applicationContext.getSharedPreferences(NAME, Context.MODE_PRIVATE)
++
++    var shakeEnabled: Boolean
++        get() = prefs.getBoolean(K_SHAKE, true)
++        set(v) { prefs.edit().putBoolean(K_SHAKE, v).apply() }
++
++    /** 0 = needs a hard shake, 1 = reacts to a gentle one. */
++    var shakeSensitivity: Float
++        get() = prefs.getFloat(K_SENS, 0.5f).coerceIn(0f, 1f)
++        set(v) { prefs.edit().putFloat(K_SENS, v.coerceIn(0f, 1f)).apply() }
++
++    var shakeCooldownSec: Int
++        get() = prefs.getInt(K_COOLDOWN, 4).coerceIn(2, 15)
++        set(v) { prefs.edit().putInt(K_COOLDOWN, v.coerceIn(2, 15)).apply() }
++
++    /** On: stronger shakes play longer reaction sequences. Off: every shake plays the short one. */
++    var shakeIntensity: Boolean
++        get() = prefs.getBoolean(K_INTENSITY, true)
++        set(v) { prefs.edit().putBoolean(K_INTENSITY, v).apply() }
++
++    var musicEnabled: Boolean
++        get() = prefs.getBoolean(K_MUSIC, true)
++        set(v) { prefs.edit().putBoolean(K_MUSIC, v).apply() }
++
++    companion object {
++        const val NAME = "mimo_features"
++        private const val K_SHAKE = "shake_enabled"
++        private const val K_SENS = "shake_sensitivity"
++        private const val K_COOLDOWN = "shake_cooldown_s"
++        private const val K_INTENSITY = "shake_intensity"
++        private const val K_MUSIC = "music_enabled"
++    }
++}
+diff -ruN orig/HomePet/app/src/main/java/com/example/homepet/feature/MusicAccess.kt up/HomePet/app/src/main/java/com/example/homepet/feature/MusicAccess.kt
+--- orig/HomePet/app/src/main/java/com/example/homepet/feature/MusicAccess.kt	1970-01-01 00:00:00.000000000 +0000
++++ up/HomePet/app/src/main/java/com/example/homepet/feature/MusicAccess.kt	2026-12-11 01:36:13.956939971 +0000
+@@ -0,0 +1,50 @@
++package com.example.homepet.feature
++
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.provider.Settings
++import android.service.notification.NotificationListenerService
++import androidx.core.app.NotificationManagerCompat
++
++/**
++ * Android only lets an app read active media sessions if it owns an ENABLED notification-listener component.
++ * This service exists purely to satisfy that requirement: it overrides no notification callbacks, so it never
++ * sees notification content. MusicMonitor uses only the media sessions' playback state.
++ */
++class MimoNotificationListener : NotificationListenerService() {
++    override fun onListenerConnected() { MusicAccess.notifyChanged() }
++    override fun onListenerDisconnected() { MusicAccess.notifyChanged() }
++}
++
++object MusicAccess {
++    /** Set by PetService while it runs; called (on the main thread) when access is granted / revoked. */
++    @Volatile var onChanged: (() -> Unit)? = null
++
++    fun component(ctx: Context) = ComponentName(ctx.applicationContext, MimoNotificationListener::class.java)
++
++    fun isGranted(ctx: Context): Boolean =
++        try { NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName) } catch (_: Exception) { false }
++
++    fun settingsIntent(ctx: Context): Intent =
++        if (Build.VERSION.SDK_INT >= 30)
++            Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
++                .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, component(ctx).flattenToString())
++        else generalSettingsIntent()
++
++    fun generalSettingsIntent() = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
++
++    /** Opens the system page; falls back to the general list if the detail page is unavailable. */
++    fun openSettings(ctx: Context) {
++        try { ctx.startActivity(settingsIntent(ctx)) }
++        catch (_: Exception) { try { ctx.startActivity(generalSettingsIntent()) } catch (_: Exception) {} }
++    }
++
++    fun notifyChanged() {
++        val cb = onChanged ?: return
++        Handler(Looper.getMainLooper()).post { cb() }
++    }
++}
+diff -ruN orig/HomePet/app/src/main/java/com/example/homepet/feature/MusicMonitor.kt up/HomePet/app/src/main/java/com/example/homepet/feature/MusicMonitor.kt
+--- orig/HomePet/app/src/main/java/com/example/homepet/feature/MusicMonitor.kt	1970-01-01 00:00:00.000000000 +0000
++++ up/HomePet/app/src/main/java/com/example/homepet/feature/MusicMonitor.kt	2026-12-11 01:36:32.181431568 +0000
+@@ -0,0 +1,131 @@
++package com.example.homepet.feature
++
++import android.content.Context
++import android.media.AudioAttributes
++import android.media.session.MediaController
++import android.media.session.MediaSession
++import android.media.session.MediaSessionManager
++import android.media.session.PlaybackState
++import android.os.Handler
++
++enum class MusicState {
++    NONE,       // no active media session (or no access)
++    STOPPED,    // sessions exist, nothing playing or paused
++    PAUSED,     // paused, or only transitional (buffering / skipping)
++    PLAYING;    // at least one music session is actually playing
++
++    companion object {
++        /** Pure aggregation of the per-session counts, kept separate so it can be unit-tested. */
++        fun combine(sessions: Int, playing: Int, pausedLike: Int): MusicState = when {
++            sessions <= 0 -> NONE
++            playing > 0 -> PLAYING
++            pausedLike > 0 -> PAUSED
++            else -> STOPPED
++        }
++
++        /** Transitional states count as "paused" so a track change / buffering blip is never mistaken for "stopped". */
++        fun isPausedLike(playbackState: Int): Boolean = when (playbackState) {
++            PlaybackState.STATE_PAUSED, PlaybackState.STATE_BUFFERING, PlaybackState.STATE_CONNECTING,
++            PlaybackState.STATE_SKIPPING_TO_NEXT, PlaybackState.STATE_SKIPPING_TO_PREVIOUS,
++            PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM -> true
++            else -> false
++        }
++    }
++}
++
++/**
++ * Event-driven music detection through MediaSessionManager. No polling: it only reacts to
++ * (a) the list of active sessions changing and (b) each session's playback-state callback.
++ * It reads playback state + audio content type only. It never touches audio, metadata or notifications.
++ * All callbacks arrive on [main].
++ */
++class MusicMonitor(private val ctx: Context, private val main: Handler, private val onState: (MusicState) -> Unit) {
++    private val msm = ctx.applicationContext.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
++    private val component = MusicAccess.component(ctx)
++    private val controllers = HashMap<MediaSession.Token, MediaController>()
++    private val callbacks = HashMap<MediaSession.Token, MediaController.Callback>()
++    private var sessionsListener: MediaSessionManager.OnActiveSessionsChangedListener? = null
++
++    var state: MusicState = MusicState.NONE
++        private set
++    val running: Boolean get() = sessionsListener != null
++
++    /** Idempotent. Returns false (and reports NONE) when access is missing or the platform refuses. */
++    fun start(): Boolean {
++        if (running) return true
++        val m = msm ?: return false
++        if (!MusicAccess.isGranted(ctx)) { publish(MusicState.NONE); return false }
++        return try {
++            val l = MediaSessionManager.OnActiveSessionsChangedListener { list -> rebind(list ?: emptyList()) }
++            m.addOnActiveSessionsChangedListener(l, component, main)
++            sessionsListener = l
++            rebind(m.getActiveSessions(component))
++            true
++        } catch (e: Exception) {          // SecurityException when access was revoked, or vendor quirks
++            teardown()
++            publish(MusicState.NONE)
++            false
++        }
++    }
++
++    /** Unregisters everything. Does not publish a state (the owner decides what a stop means). */
++    fun stop() {
++        teardown()
++        state = MusicState.NONE
++    }
++
++    private fun teardown() {
++        sessionsListener?.let { try { msm?.removeOnActiveSessionsChangedListener(it) } catch (_: Exception) {} }
++        sessionsListener = null
++        for ((t, c) in controllers) callbacks[t]?.let { try { c.unregisterCallback(it) } catch (_: Exception) {} }
++        controllers.clear(); callbacks.clear()
++    }
++
++    private fun rebind(list: List<MediaController>) {
++        val seen = HashSet<MediaSession.Token>()
++        for (c in list) {
++            val t = c.sessionToken
++            seen.add(t)
++            if (controllers.containsKey(t)) continue
++            val cb = object : MediaController.Callback() {
++                override fun onPlaybackStateChanged(s: PlaybackState?) { recompute() }
++                override fun onSessionDestroyed() {
++                    controllers.remove(t)?.let { old -> callbacks.remove(t)?.let { try { old.unregisterCallback(it) } catch (_: Exception) {} } }
++                    recompute()
++                }
++            }
++            try { c.registerCallback(cb, main) } catch (_: Exception) { continue }
++            controllers[t] = c; callbacks[t] = cb
++        }
++        val gone = controllers.keys.filter { it !in seen }
++        for (t in gone) {
++            val c = controllers.remove(t)
++            val cb = callbacks.remove(t)
++            if (c != null && cb != null) try { c.unregisterCallback(cb) } catch (_: Exception) {}
++        }
++        recompute()
++    }
++
++    private fun recompute() {
++        if (!running) return
++        var playing = 0; var pausedLike = 0
++        for (c in controllers.values) {
++            val ps = (try { c.playbackState } catch (_: Exception) { null }) ?: continue
++            if (ps.state == PlaybackState.STATE_PLAYING) { if (isMusic(c)) playing++ }
++            else if (MusicState.isPausedLike(ps.state)) pausedLike++
++        }
++        publish(MusicState.combine(controllers.size, playing, pausedLike))
++    }
++
++    /** Video / speech sessions declare their content type; everything else (incl. unspecified) counts as music. */
++    private fun isMusic(c: MediaController): Boolean = try {
++        val ct = c.playbackInfo?.audioAttributes?.contentType
++        ct != AudioAttributes.CONTENT_TYPE_MOVIE && ct != AudioAttributes.CONTENT_TYPE_SPEECH
++    } catch (_: Exception) { true }
++
++    private fun publish(s: MusicState) {
++        if (s == state) return
++        state = s
++        onState(s)
++    }
++}
+diff -ruN orig/HomePet/app/src/main/java/com/example/homepet/feature/ShakeDetector.kt up/HomePet/app/src/main/java/com/example/homepet/feature/ShakeDetector.kt
+--- orig/HomePet/app/src/main/java/com/example/homepet/feature/ShakeDetector.kt	1970-01-01 00:00:00.000000000 +0000
++++ up/HomePet/app/src/main/java/com/example/homepet/feature/ShakeDetector.kt	2026-12-11 01:36:13.954457943 +0000
+@@ -0,0 +1,88 @@
++package com.example.homepet.feature
++
++import kotlin.math.sqrt
++
++/**
++ * Pure shake-gesture recogniser (no Android classes, so it is unit-testable). Allocation-free per sample.
++ *
++ * Pipeline: low-pass filter estimates gravity -> subtract it (linear acceleration) -> a sample is "strong" when its
++ * magnitude passes [threshold] -> a shake needs [MIN_JERKS] strong jerks, at least [MIN_REVERSALS] of them in the
++ * opposite direction of the previous one, inside [MAX_WINDOW_MS]. After a shake fires the detector is disarmed for the
++ * cooldown AND until the phone has been calm for [QUIET_MS], so one continuous shaking gesture fires once.
++ *
++ * Returns 0 (no shake) or the intensity 1 (light), 2 (medium), 3 (strong) of the shake that just completed.
++ */
++class ShakeDetector(threshold: Float = DEFAULT_THRESHOLD, cooldownMs: Long = 4000L) {
++    @Volatile var threshold: Float = threshold
++    @Volatile var cooldownMs: Long = cooldownMs
++
++    private var gx = 0f; private var gy = 0f; private var gz = 0f
++    private var haveGravity = false
++    private var jerks = 0
++    private var reversals = 0
++    private var windowStart = 0L
++    private var lastJerkT = 0L
++    private var lastStrongT = Long.MIN_VALUE / 2
++    private var px = 0f; private var py = 0f; private var pz = 0f
++    private var peak = 0f
++    private var armed = true
++    private var cooldownUntil = 0L
++
++    fun reset() {
++        haveGravity = false; jerks = 0; reversals = 0; peak = 0f
++        armed = true; cooldownUntil = 0L; lastStrongT = Long.MIN_VALUE / 2
++    }
++
++    fun onSample(x: Float, y: Float, z: Float, tMs: Long): Int {
++        if (!haveGravity) { gx = x; gy = y; gz = z; haveGravity = true; return 0 }
++        gx = ALPHA * gx + (1f - ALPHA) * x
++        gy = ALPHA * gy + (1f - ALPHA) * y
++        gz = ALPHA * gz + (1f - ALPHA) * z
++        val lx = x - gx; val ly = y - gy; val lz = z - gz
++        val mag = sqrt(lx * lx + ly * ly + lz * lz)
++        val thr = threshold
++        val strong = mag >= thr
++
++        if (!armed && tMs >= cooldownUntil && tMs - lastStrongT >= QUIET_MS) {
++            armed = true; jerks = 0; reversals = 0; peak = 0f
++        }
++        if (!strong) return 0
++        lastStrongT = tMs
++        if (!armed) return 0
++
++        if (jerks > 0 && tMs - windowStart > MAX_WINDOW_MS) { jerks = 0; reversals = 0; peak = 0f }
++        if (jerks == 0 || tMs - lastJerkT >= MIN_GAP_MS) {
++            if (jerks == 0) windowStart = tMs
++            else if (lx * px + ly * py + lz * pz < 0f) reversals++
++            jerks++
++            lastJerkT = tMs
++            px = lx; py = ly; pz = lz
++        }
++        if (mag > peak) peak = mag
++
++        if (jerks >= MIN_JERKS && reversals >= MIN_REVERSALS) {
++            val ratio = peak / thr
++            val level = if (ratio < LIGHT_MAX) 1 else if (ratio < MEDIUM_MAX) 2 else 3
++            armed = false
++            cooldownUntil = tMs + cooldownMs
++            jerks = 0; reversals = 0; peak = 0f
++            return level
++        }
++        return 0
++    }
++
++    companion object {
++        const val DEFAULT_THRESHOLD = 15f      // m/s^2 of linear acceleration (gravity removed)
++        const val ALPHA = 0.9f                 // gravity low-pass
++        const val MIN_JERKS = 3
++        const val MIN_REVERSALS = 2
++        const val MIN_GAP_MS = 70L
++        const val MAX_WINDOW_MS = 1200L
++        const val QUIET_MS = 400L
++        const val LIGHT_MAX = 1.4f
++        const val MEDIUM_MAX = 1.9f
++
++        /** Sensitivity 0..1 -> threshold in m/s^2 (0.5 -> 15). Higher sensitivity = lower threshold. */
++        fun thresholdFor(sensitivity: Float): Float = 19f - 8f * sensitivity.coerceIn(0f, 1f)
++    }
++}
+diff -ruN orig/HomePet/app/src/main/java/com/example/homepet/feature/ShakeSensor.kt up/HomePet/app/src/main/java/com/example/homepet/feature/ShakeSensor.kt
+--- orig/HomePet/app/src/main/java/com/example/homepet/feature/ShakeSensor.kt	1970-01-01 00:00:00.000000000 +0000
++++ up/HomePet/app/src/main/java/com/example/homepet/feature/ShakeSensor.kt	2026-12-11 01:36:13.955511809 +0000
+@@ -0,0 +1,55 @@
++package com.example.homepet.feature
++
++import android.content.Context
++import android.hardware.Sensor
++import android.hardware.SensorEvent
++import android.hardware.SensorEventListener
++import android.hardware.SensorManager
++import android.os.Handler
++import android.os.HandlerThread
++import android.os.Process
++
++/**
++ * Accelerometer wrapper. Samples are processed on a private background thread that exists ONLY while listening;
++ * the main thread is only touched when a shake is actually detected. No camera, microphone or screenshots involved.
++ */
++class ShakeSensor(ctx: Context, private val main: Handler, private val onShake: (Int) -> Unit) : SensorEventListener {
++    private val sm = ctx.applicationContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
++    private val accel: Sensor? = sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
++    private val detector = ShakeDetector()
++    private var thread: HandlerThread? = null
++
++    val available: Boolean get() = accel != null
++    val listening: Boolean get() = thread != null
++
++    /** Starts listening (or just updates the thresholds when already listening). Returns false without a sensor. */
++    fun start(sensitivity: Float, cooldownMs: Long): Boolean {
++        val s = sm ?: return false
++        val a = accel ?: return false
++        detector.threshold = ShakeDetector.thresholdFor(sensitivity)
++        detector.cooldownMs = cooldownMs
++        if (thread != null) return true
++        detector.reset()
++        val t = HandlerThread("MimoShake", Process.THREAD_PRIORITY_BACKGROUND).also { it.start() }
++        val ok = try { s.registerListener(this, a, SensorManager.SENSOR_DELAY_GAME, Handler(t.looper)) } catch (e: Exception) { false }
++        if (!ok) { t.quitSafely(); return false }
++        thread = t
++        return true
++    }
++
++    fun stop() {
++        val t = thread ?: return
++        thread = null
++        try { sm?.unregisterListener(this) } catch (_: Exception) {}
++        t.quitSafely()
++    }
++
++    override fun onSensorChanged(e: SensorEvent) {
++        val v = e.values
++        if (v.size < 3) return
++        val level = detector.onSample(v[0], v[1], v[2], e.timestamp / 1_000_000L)
++        if (level > 0) main.post { onShake(level) }
++    }
++
++    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
++}
+diff -ruN orig/HomePet/app/src/main/java/com/example/homepet/ui/SettingsScreen.kt up/HomePet/app/src/main/java/com/example/homepet/ui/SettingsScreen.kt
+--- orig/HomePet/app/src/main/java/com/example/homepet/ui/SettingsScreen.kt	2026-12-10 23:06:20.000000000 +0000
++++ up/HomePet/app/src/main/java/com/example/homepet/ui/SettingsScreen.kt	2026-12-11 01:38:11.033750600 +0000
+@@ -18,11 +18,13 @@
+ import androidx.compose.foundation.verticalScroll
+ import androidx.compose.material3.HorizontalDivider
+ import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.Slider
+ import androidx.compose.material3.Switch
+ import androidx.compose.material3.Text
+ import androidx.compose.material3.TextButton
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableFloatStateOf
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.remember
+ import androidx.compose.runtime.setValue
+@@ -37,6 +39,8 @@
+ import com.example.homepet.PetService
+ import com.example.homepet.PetTheme
+ import com.example.homepet.R
++import com.example.homepet.feature.FeaturePrefs
++import com.example.homepet.feature.MusicAccess
+ import com.example.homepet.icons.IconDebug
+ import com.example.homepet.character.RenderUtil
+ import com.example.homepet.ui.components.MimoButton
+@@ -89,6 +93,13 @@
+         Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)?.contains("${ctx.packageName}/") == true
+     }
+     val notif = remember(resume) { NotificationManagerCompat.from(ctx).areNotificationsEnabled() }
++    val musicAccess = remember(resume) { MusicAccess.isGranted(ctx) }
++    val fp = remember { FeaturePrefs(ctx) }
++    var shakeOn by remember { mutableStateOf(fp.shakeEnabled) }
++    var sens by remember { mutableFloatStateOf(fp.shakeSensitivity) }
++    var cool by remember { mutableFloatStateOf(fp.shakeCooldownSec.toFloat()) }
++    var intensity by remember { mutableStateOf(fp.shakeIntensity) }
++    var musicOn by remember { mutableStateOf(fp.musicEnabled) }
+     val version = remember { try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "" } catch (_: Exception) { "" } }
+     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { vm.applyFile(it, showMessage) } }
+ 
+@@ -115,6 +126,47 @@
+                 }
+             }
+ 
++            MimoSectionHeader(stringResource(R.string.settings_reactions))
++            MimoCard(Modifier.fillMaxWidth()) {
++                Column(Modifier.padding(Spacing.lg), verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
++                    Row(verticalAlignment = Alignment.CenterVertically) {
++                        Column(Modifier.weight(1f).padding(end = Spacing.sm)) {
++                            Text(stringResource(R.string.shake_title), style = MaterialTheme.typography.titleSmall)
++                            Text(stringResource(R.string.shake_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
++                        }
++                        Switch(checked = shakeOn, onCheckedChange = { shakeOn = it; fp.shakeEnabled = it })
++                    }
++                    if (shakeOn) {
++                        Text(stringResource(R.string.shake_sensitivity, (sens * 100).toInt()), style = MaterialTheme.typography.bodyMedium)
++                        Slider(value = sens, onValueChange = { sens = it }, onValueChangeFinished = { fp.shakeSensitivity = sens }, valueRange = 0f..1f)
++                        Text(stringResource(R.string.shake_cooldown, cool.toInt()), style = MaterialTheme.typography.bodyMedium)
++                        Slider(value = cool, onValueChange = { cool = it }, onValueChangeFinished = { fp.shakeCooldownSec = cool.toInt() }, valueRange = 2f..15f, steps = 12)
++                        Row(verticalAlignment = Alignment.CenterVertically) {
++                            Column(Modifier.weight(1f).padding(end = Spacing.sm)) {
++                                Text(stringResource(R.string.shake_intensity_title), style = MaterialTheme.typography.bodyMedium)
++                                Text(stringResource(R.string.shake_intensity_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
++                            }
++                            Switch(checked = intensity, onCheckedChange = { intensity = it; fp.shakeIntensity = it })
++                        }
++                    }
++                }
++            }
++            Spacer(Modifier.height(Spacing.md))
++            MimoCard(Modifier.fillMaxWidth()) {
++                Column {
++                    Row(Modifier.fillMaxWidth().padding(start = Spacing.lg, end = Spacing.lg, top = Spacing.lg), verticalAlignment = Alignment.CenterVertically) {
++                        Column(Modifier.weight(1f).padding(end = Spacing.sm)) {
++                            Text(stringResource(R.string.music_title), style = MaterialTheme.typography.titleSmall)
++                            Text(stringResource(R.string.music_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
++                        }
++                        Switch(checked = musicOn, onCheckedChange = { musicOn = it; fp.musicEnabled = it })
++                    }
++                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(top = Spacing.md))
++                    PermissionRow(stringResource(R.string.perm_music), stringResource(R.string.perm_music_desc), musicAccess,
++                        if (musicAccess) null else stringResource(R.string.perm_music_hint)) { MusicAccess.openSettings(ctx) }
++                }
++            }
++
+             MimoSectionHeader(stringResource(R.string.settings_permissions))
+             MimoCard(Modifier.fillMaxWidth()) {
+                 Column {
+diff -ruN orig/HomePet/app/src/main/res/values/strings.xml up/HomePet/app/src/main/res/values/strings.xml
+--- orig/HomePet/app/src/main/res/values/strings.xml	2026-12-10 23:06:20.000000000 +0000
++++ up/HomePet/app/src/main/res/values/strings.xml	2026-12-11 01:38:11.032740679 +0000
+@@ -158,4 +158,16 @@
+     <string name="settings_developer">Developer</string>
+     <string name="debug_icons_title">Icon detection overlay</string>
+     <string name="debug_icons_desc">Draws each detected icon, its top edge, the label and why items were rejected. Needs Icon vision turned on.</string>
++    <string name="settings_reactions">Reactions</string>
++    <string name="shake_title">Shake reactions</string>
++    <string name="shake_desc">Mimo reacts when you shake your phone. The motion sensor is used only while Mimo is on screen and the display is on.</string>
++    <string name="shake_sensitivity">Sensitivity: %1$d%%</string>
++    <string name="shake_cooldown">Pause between reactions: %1$d s</string>
++    <string name="shake_intensity_title">Stronger shakes, bigger reactions</string>
++    <string name="shake_intensity_desc">Off: every shake gets a short reaction.</string>
++    <string name="music_title">Music companion</string>
++    <string name="music_desc">Mimo enjoys music while it plays. It only learns whether something is playing, never the audio, song titles or your notifications.</string>
++    <string name="perm_music">Music access (Notification access)</string>
++    <string name="perm_music_desc">Android requires this permission to tell when media is playing. Mimo does not read your notifications.</string>
++    <string name="perm_music_hint">If the switch is greyed out: App info › ⋮ › Allow restricted settings.</string>
+ </resources>
+diff -ruN orig/HomePet/app/src/main/res/values-ar/strings.xml up/HomePet/app/src/main/res/values-ar/strings.xml
+--- orig/HomePet/app/src/main/res/values-ar/strings.xml	2026-12-10 23:06:20.000000000 +0000
++++ up/HomePet/app/src/main/res/values-ar/strings.xml	2026-12-11 01:38:11.033331837 +0000
+@@ -162,4 +162,16 @@
+     <string name="settings_developer">المطوّر</string>
+     <string name="debug_icons_title">طبقة كشف الأيقونات</string>
+     <string name="debug_icons_desc">ترسم كل أيقونة تم اكتشافها وحافتها العلوية واسمها وسبب رفض العناصر. تتطلب تفعيل رؤية الأيقونات.</string>
++    <string name="settings_reactions">التفاعلات</string>
++    <string name="shake_title">التفاعل مع الهز</string>
++    <string name="shake_desc">يتفاعل ميمو عندما تهز هاتفك. يُستخدم مستشعر الحركة فقط أثناء ظهور ميمو على الشاشة وتشغيل العرض.</string>
++    <string name="shake_sensitivity">الحساسية: %1$d%%</string>
++    <string name="shake_cooldown">الفاصل بين التفاعلات: %1$d ث</string>
++    <string name="shake_intensity_title">هزّ أقوى، تفاعل أكبر</string>
++    <string name="shake_intensity_desc">عند الإيقاف: كل هزّة تُحدث تفاعلاً قصيراً.</string>
++    <string name="music_title">رفيق الموسيقى</string>
++    <string name="music_desc">يستمتع ميمو بالموسيقى أثناء تشغيلها. يعرف فقط ما إذا كان هناك شيء قيد التشغيل، ولا يصل إلى الصوت أو أسماء الأغاني أو إشعاراتك.</string>
++    <string name="perm_music">الوصول إلى الموسيقى (الوصول إلى الإشعارات)</string>
++    <string name="perm_music_desc">يتطلب أندرويد هذا الإذن لمعرفة متى يتم تشغيل الوسائط. لا يقرأ ميمو إشعاراتك.</string>
++    <string name="perm_music_hint">إذا كان المفتاح معطّلاً: معلومات التطبيق ‹ ⋮ ‹ السماح بالإعدادات المقيّدة.</string>
+ </resources>
+diff -ruN orig/HomePet/app/src/test/java/com/example/homepet/feature/FeatureAnimationsTest.kt up/HomePet/app/src/test/java/com/example/homepet/feature/FeatureAnimationsTest.kt
+--- orig/HomePet/app/src/test/java/com/example/homepet/feature/FeatureAnimationsTest.kt	1970-01-01 00:00:00.000000000 +0000
++++ up/HomePet/app/src/test/java/com/example/homepet/feature/FeatureAnimationsTest.kt	2026-12-11 01:39:00.485365744 +0000
+@@ -0,0 +1,75 @@
++package com.example.homepet.feature
++
++import com.example.homepet.character.AnimationRegistry
++import com.example.homepet.character.CharacterEvent
++import com.example.homepet.character.ManifestParser
++import com.example.homepet.character.TestData
++import org.junit.Assert.*
++import org.junit.Test
++import java.io.File
++
++class FeatureAnimationsTest {
++    private fun reg(p: TestData.Pkg, patch: (String) -> String = { it }) =
++        AnimationRegistry(ManifestParser.parse(patch(p.manifest())), File("."))
++
++    @Test fun exactIdWins() {
++        val r = FeatureAnimations(reg(TestData.Pkg("c").seq("shake_surprised", 2, false).seq("shake_dizzy", 2)))
++        assertEquals("shake_surprised", r.resolve(FeatureAnim.SHAKE_SURPRISED))
++        assertEquals("shake_dizzy", r.resolve(FeatureAnim.SHAKE_DIZZY))
++    }
++
++    @Test fun missingFallsBackToClosest() {
++        val r = FeatureAnimations(reg(TestData.Pkg("c").seq("shake_dizzy", 2)))
++        assertEquals("shake_dizzy", r.resolve(FeatureAnim.SHAKE_SURPRISED))
++        assertEquals("shake_dizzy", r.resolve(FeatureAnim.SHAKE_STUMBLE))
++        assertNull(r.resolve(FeatureAnim.SHAKE_RECOVER))            // nothing sensible: caller skips the step
++    }
++
++    @Test fun musicStopHasNoSubstitute() {
++        val r = FeatureAnimations(reg(TestData.Pkg("c").seq("music_dance", 2).seq("music_head_bob", 2)))
++        assertNull(r.resolve(FeatureAnim.MUSIC_STOP))
++        assertEquals("music_head_bob", r.resolve(FeatureAnim.MUSIC_SLOW_DANCE))
++    }
++
++    @Test fun keywordMatchFindsDifferentlyNamedAnimation() {
++        val r = FeatureAnimations(reg(TestData.Pkg("c").seq("happy_dance_loop", 2).seq("walk", 2)))
++        assertEquals("happy_dance_loop", r.resolve(FeatureAnim.MUSIC_DANCE))
++        assertNull(r.resolve(FeatureAnim.SHAKE_DIZZY))
++    }
++
++    @Test fun characterWithoutAnyFeatureAnimationsResolvesNothing() {
++        val r = FeatureAnimations(reg(TestData.five()))
++        FeatureAnim.values().forEach { assertNull(it.name, r.resolve(it)) }
++    }
++
++    @Test fun nullRegistryIsSafe() {
++        val r = FeatureAnimations(null)
++        FeatureAnim.values().forEach { assertNull(r.resolve(it)) }
++        assertNull(r.tapReaction()); assertFalse(r.isLooping("x"))
++    }
++
++    @Test fun featureMappingsOverrideAndInvalidOnesAreIgnored() {
++        val p = TestData.Pkg("c").seq("a", 2).seq("b", 2)
++        val r = FeatureAnimations(reg(p) { it.replace("\"behaviorMappings\":{", "\"featureMappings\":{\"shake_surprised\":\"b\",\"shake_dizzy\":\"ghost\"},\"behaviorMappings\":{") })
++        assertEquals("b", r.resolve(FeatureAnim.SHAKE_SURPRISED))
++        assertNull(r.resolve(FeatureAnim.SHAKE_DIZZY))               // mapped to an animation that does not exist
++    }
++
++    @Test fun featureMappingsSurviveSaveAndReload() {
++        val p = TestData.Pkg("c").seq("a", 2)
++        val m = ManifestParser.parse(p.manifest().replace("\"behaviorMappings\":{", "\"featureMappings\":{\"music_dance\":\"a\"},\"behaviorMappings\":{"))
++        val again = ManifestParser.parse(ManifestParser.toJson(m))
++        assertEquals(mapOf("music_dance" to "a"), again.featureMappings)
++    }
++
++    @Test fun oldManifestsWithoutFeatureMappingsStillParse() {
++        assertTrue(ManifestParser.parse(TestData.five().manifest()).featureMappings.isEmpty())
++    }
++
++    @Test fun tapReactionIsTheSafeShakeFallback() {
++        val p = TestData.Pkg("c").seq("wave", 2, false); p.maps["ON_TAP"] = "wave"
++        val a = reg(p)
++        assertEquals("wave", FeatureAnimations(a).tapReaction())
++        assertEquals("wave", a.idFor(CharacterEvent.ON_TAP))
++    }
++}
+diff -ruN orig/HomePet/app/src/test/java/com/example/homepet/feature/MusicStateTest.kt up/HomePet/app/src/test/java/com/example/homepet/feature/MusicStateTest.kt
+--- orig/HomePet/app/src/test/java/com/example/homepet/feature/MusicStateTest.kt	1970-01-01 00:00:00.000000000 +0000
++++ up/HomePet/app/src/test/java/com/example/homepet/feature/MusicStateTest.kt	2026-12-11 01:39:00.486514669 +0000
+@@ -0,0 +1,20 @@
++package com.example.homepet.feature
++
++import android.media.session.PlaybackState
++import org.junit.Assert.*
++import org.junit.Test
++
++class MusicStateTest {
++    @Test fun noSessionsIsNone() = assertEquals(MusicState.NONE, MusicState.combine(0, 0, 0))
++    @Test fun anyPlayingWins() = assertEquals(MusicState.PLAYING, MusicState.combine(3, 1, 2))
++    @Test fun pausedOnlyIsPaused() = assertEquals(MusicState.PAUSED, MusicState.combine(2, 0, 1))
++    @Test fun idleSessionsAreStopped() = assertEquals(MusicState.STOPPED, MusicState.combine(1, 0, 0))
++
++    @Test fun transitionalStatesCountAsPausedNeverStopped() {
++        listOf(PlaybackState.STATE_PAUSED, PlaybackState.STATE_BUFFERING, PlaybackState.STATE_CONNECTING,
++            PlaybackState.STATE_SKIPPING_TO_NEXT, PlaybackState.STATE_SKIPPING_TO_PREVIOUS,
++            PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM).forEach { assertTrue(MusicState.isPausedLike(it)) }
++        listOf(PlaybackState.STATE_PLAYING, PlaybackState.STATE_STOPPED, PlaybackState.STATE_NONE, PlaybackState.STATE_ERROR)
++            .forEach { assertFalse(MusicState.isPausedLike(it)) }
++    }
++}
+diff -ruN orig/HomePet/app/src/test/java/com/example/homepet/feature/ShakeDetectorTest.kt up/HomePet/app/src/test/java/com/example/homepet/feature/ShakeDetectorTest.kt
+--- orig/HomePet/app/src/test/java/com/example/homepet/feature/ShakeDetectorTest.kt	1970-01-01 00:00:00.000000000 +0000
++++ up/HomePet/app/src/test/java/com/example/homepet/feature/ShakeDetectorTest.kt	2026-12-11 01:39:00.484069865 +0000
+@@ -0,0 +1,71 @@
++package com.example.homepet.feature
++
++import org.junit.Assert.*
++import org.junit.Test
++import kotlin.math.sin
++
++class ShakeDetectorTest {
++    /** Feeds synthetic 50 Hz accelerometer samples (gravity on z, motion on x). */
++    private class Sim(val d: ShakeDetector) {
++        var t = 0L
++        val levels = ArrayList<Int>()
++        private fun step(x: Float) { val l = d.onSample(x, 0f, 9.81f, t); if (l > 0) levels += l; t += 20 }
++        fun rest(ms: Int) { repeat(ms / 20) { step(0f) } }
++        fun walk(ms: Int) { for (i in 0 until ms / 20) step(sin(i * 0.3f) * 3f) }
++        fun shake(ms: Int, amp: Float) { for (i in 0 until ms / 20) step(if ((i / 5) % 2 == 0) amp else -amp) }
++    }
++
++    private fun sim(cooldownMs: Long = 1000L) = Sim(ShakeDetector(ShakeDetector.thresholdFor(0.5f), cooldownMs))
++
++    @Test fun thresholdMapsSensitivity() {
++        assertEquals(15f, ShakeDetector.thresholdFor(0.5f), 0.001f)
++        assertTrue(ShakeDetector.thresholdFor(1f) < ShakeDetector.thresholdFor(0f))
++    }
++
++    @Test fun lyingStillAndWalkingNeverTrigger() {
++        val s = sim()
++        s.rest(5000); s.walk(5000); s.rest(1000)
++        assertTrue(s.levels.isEmpty())
++    }
++
++    @Test fun aSingleBumpDoesNotTrigger() {
++        val s = sim()
++        s.rest(1000); s.shake(100, 40f); s.rest(2000)
++        assertTrue(s.levels.isEmpty())
++    }
++
++    @Test fun realShakeTriggersOnce() {
++        val s = sim()
++        s.rest(500); s.shake(1000, 25f); s.rest(1000)
++        assertEquals(1, s.levels.size)
++    }
++
++    @Test fun oneContinuousShakeDoesNotRepeat() {
++        val s = sim(cooldownMs = 1000L)
++        s.rest(500); s.shake(5000, 25f); s.rest(500)
++        assertEquals(1, s.levels.size)          // cooldown passed during the shake, but the phone never calmed down
++    }
++
++    @Test fun cooldownBlocksThenReleases() {
++        val s = sim(cooldownMs = 4000L)
++        s.rest(500); s.shake(1000, 25f); s.rest(800)
++        s.shake(1000, 25f); s.rest(500)          // still inside the 4 s cooldown
++        assertEquals(1, s.levels.size)
++        s.rest(4000); s.shake(1000, 25f); s.rest(500)
++        assertEquals(2, s.levels.size)
++    }
++
++    @Test fun harderShakesGiveHigherIntensity() {
++        val soft = sim(); soft.rest(500); soft.shake(1000, 18f)
++        val hard = sim(); hard.rest(500); hard.shake(1000, 45f)
++        assertTrue(hard.levels.isNotEmpty())
++        assertEquals(3, hard.levels.first())
++        if (soft.levels.isNotEmpty()) assertTrue(soft.levels.first() <= hard.levels.first())
++    }
++
++    @Test fun lowSensitivityIgnoresModerateShake() {
++        val s = Sim(ShakeDetector(ShakeDetector.thresholdFor(0f), 1000L))   // threshold 19
++        s.rest(500); s.shake(1000, 12f); s.rest(500)
++        assertTrue(s.levels.isEmpty())
++    }
++}
